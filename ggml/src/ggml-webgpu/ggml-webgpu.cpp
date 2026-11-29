@@ -517,8 +517,25 @@ static void ggml_backend_webgpu_check_wait_status(wgpu::WaitStatus wait_status,
     }
 }
 
+#ifdef __EMSCRIPTEN__
+// Safari (WebKit, on macOS and iOS) loses the WebGPU device (DeviceLostReason 1, no message) when many large command
+// batches are queued at once. Gemma 3's vision encoder (4,096 patches, 27 layers) does it every time in Safari 27.3;
+// at most 2 batches in flight it runs (first token 7.4 s; text decode unchanged). Chrome does not need the cap and
+// loses ~12% decode speed with it, so it applies to WebKit only.
+EM_JS(int, ggml_webgpu_is_webkit, (), {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    const has = (t) => ua.indexOf(t) >= 0;
+    return has('AppleWebKit') && !has('Chrome') && !has('Chromium') && !has('Edg') ? 1 : 0;
+});
+#endif
+
 // TODO: these next two functions may want tuning across different platforms and workloads,
 static uint32_t ggml_backend_webgpu_get_max_inflight_batches() {
+#ifdef __EMSCRIPTEN__
+    if (ggml_webgpu_is_webkit()) {
+        return 2;
+    }
+#endif
     return UINT32_MAX;
 }
 
