@@ -1896,6 +1896,32 @@ bool llama_model_loader::load_all_data(
                         ++buffer_idx;
                         buffer_idx %= n_buffers;
                     }
+                } else if (file->read_alignment() == 1) {
+                    // No async uploads and no direct IO: read and upload the tensor in pieces through one small buffer.
+                    // Reading it whole needs a buffer as big as the tensor (360 MB for Gemma 3's token embedding). On
+                    // wasm the heap never shrinks, so that peak stays as page memory after the load: about 1 GB in
+                    // Safari for MedGemma 4B, which an iPhone can't spare (its page limit is about 1.9 GB).
+                    constexpr size_t PIECE = 8u * 1024 * 1024;
+                    const size_t buf_size = std::min(n_size, PIECE);
+                    if (!read_buf || ggml_backend_buffer_get_size(read_buf.get()) < buf_size) {
+                        read_buf.reset();
+                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), PIECE));
+                        if (!read_buf) {
+                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", PIECE));
+                        }
+                    }
+                    uint8_t * piece = (uint8_t *) ggml_backend_buffer_get_base(read_buf.get());
+                    file->seek(weight->offs, SEEK_SET);
+                    for (size_t done = 0; done < n_size;) {
+                        const size_t n = std::min(PIECE, n_size - done);
+                        file->read_raw(piece, n);
+                        ggml_backend_tensor_set(cur, piece, done, n);
+                        // validation needs whole rows: only when the tensor fits in one piece
+                        if (check_tensors && n == n_size && !ggml_validate_row_data(cur->type, piece, n)) {
+                            throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                        }
+                        done += n;
+                    }
                 } else {
                     // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
                     const size_t align          = file->read_alignment();
